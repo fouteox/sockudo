@@ -1,0 +1,271 @@
+name: Build image (jemalloc pages for arm64 kernels)
+# Fork only. Builds an upstream Sockudo release as is, for linux/arm64, with
+# JEMALLOC_SYS_WITH_LG_PAGE=16. Upstream's arm64 image keeps jemalloc's 4 KiB pages and exits
+# with "<jemalloc>: Unsupported system page size" on the 16 KiB pages of the Raspberry Pi 5
+# kernel. 2^16 runs on 4, 16 and 64 KiB pages, as rustc does for its own aarch64 jemalloc.
+#
+# Every day, the latest upstream release published at least 72 hours ago is built when it has no
+# image yet. A dispatch builds a given release, or publishes the next revision of one that already
+# has an image. The image is ghcr.io/<owner>/sockudo:<version>-lgpage16.<revision>, for example
+# 5.3.0-lgpage16.1, and published versions are never replaced.
+#
+# The published image is signed and attested before any tag points to it: cosign keyless signature
+# of the index, cosign attestation of the BuildKit SLSA v1 provenance, and GitHub artifact
+# attestation. The certificate identity is this file on the default branch, which the admission
+# policy of fouteox/gitops pins. Renovate then proposes the new version to fouteox/gitops, where
+# it is merged by hand.
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Upstream release tag (e.g. v5.3.0); empty for the latest one at least 72 hours old'
+        type: string
+        required: false
+      rebuild:
+        description: 'Publish the next revision even when the release already has an image'
+        type: boolean
+        default: false
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  plan:
+    name: Choose the release
+    runs-on: ubuntu-latest
+    if: github.repository_owner != 'sockudo'
+    permissions:
+      actions: write # keep the schedule alive
+      packages: read # look for the images already published
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      image: ${{ steps.plan.outputs.image }}
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      # GitHub disables a scheduled workflow after 60 days without activity in a public
+      # repository, and this branch stays quiet between upstream releases. Enabling it again
+      # restarts that delay.
+      - name: Keep the schedule alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable build-image.yml --repo "$GITHUB_REPOSITORY"
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Release, revision and existing images
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          REBUILD: ${{ inputs.rebuild }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          default_branch="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          if [[ $GITHUB_REF != "refs/heads/${default_branch}" ]]; then
+            echo "::error::Run this workflow from ${default_branch}: the signature identity is pinned to it"
+            exit 1
+          fi
+          # Published releases only, at least 72 hours old: the same release age as every
+          # other dependency of fouteox/gitops. The highest version wins, so that a patch on an
+          # older line, published later, is not taken for the latest release.
+          cutoff="$(date -u -d '72 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+          releases="$(gh api 'repos/sockudo/sockudo/releases?per_page=30' \
+            --jq "[.[] | select((.draft or .prerelease) | not) | select(.published_at <= \"${cutoff}\") | .tag_name
+                  | select(test(\"^v[0-9]+[.][0-9]+[.][0-9]+$\"))]
+                  | sort_by(ltrimstr(\"v\") | split(\".\") | map(tonumber)) | reverse")"
+          if [[ -n $RELEASE ]]; then
+            if ! jq -e --arg tag "$RELEASE" 'index($tag) != null' <<<"$releases" >/dev/null; then
+              echo "::error::${RELEASE} is not a published upstream release at least 72 hours old"
+              exit 1
+            fi
+            release="$RELEASE"
+          else
+            release="$(jq -er '.[0]' <<<"$releases")"
+          fi
+          version="${release#v}"
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag ${release}"
+            exit 1
+          fi
+          image="ghcr.io/${OWNER,,}/sockudo"
+          revision=1
+          while docker buildx imagetools inspect "${image}:${version}-lgpage16.${revision}" >/dev/null 2>&1; do
+            revision=$((revision + 1))
+          done
+          build=true
+          if [[ $revision -gt 1 && $REBUILD != true ]]; then
+            build=false
+            echo "${image}:${version}-lgpage16.$((revision - 1)) already exists, nothing to build" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "build=${build}"
+            echo "image=${image}"
+            echo "release=${release}"
+            echo "version=${version}-lgpage16.${revision}"
+          } >> "$GITHUB_OUTPUT"
+  build:
+    name: Build and test arm64
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+    steps:
+      # The upstream release as is: the build context, its Dockerfile and the Git source the
+      # BuildKit provenance records are those of sockudo/sockudo.
+      - name: Checkout the upstream release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sockudo/sockudo
+          ref: ${{ needs.plan.outputs.release }}
+          persist-credentials: false
+      - name: Upstream revision
+        id: source
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          # BuildKit SLSA v1 provenance with the Git source.
+          provenance: mode=max,version=v1
+          pull: true
+          no-cache: true
+          build-args: |
+            JEMALLOC_SYS_WITH_LG_PAGE=16
+          labels: |
+            org.opencontainers.image.source=https://github.com/sockudo/sockudo
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+          tags: ${{ needs.plan.outputs.image }}:arm64-${{ needs.plan.outputs.version }}
+          push: true
+      # jemalloc prints its statistics at exit with this option: the page it was built for must be
+      # 64 KiB. The runner's kernel uses 4 KiB pages, so this checks the build, not a 16 KiB host.
+      - name: Check jemalloc's page size and the version
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          set -euo pipefail
+          output="$(docker run --rm --pull always -e _RJEM_MALLOC_CONF=stats_print:true \
+            "${IMAGE}:arm64-${VERSION}" sockudo --version 2>&1)"
+          grep -E '^ *Page size: +65536$' <<<"$output"
+          grep -F " ${RELEASE#v}" <<<"$output"
+  manifest:
+    name: Sign and publish
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write # GitHub artifact attestation
+      contents: write # Git tag of the published version
+      id-token: write # keyless signatures
+      packages: write # push to ghcr.io
+    steps:
+      - name: Install buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      # The index is assembled under a staging tag only: the published tag is moved to it once it is
+      # signed and attested, so a published tag never points to an unsigned image.
+      - name: Assemble the index
+        id: index
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:unsigned-${VERSION}" "${IMAGE}:arm64-${VERSION}"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:unsigned-${VERSION}" --format '{{ json .Manifest }}' | jq -er .digest)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      # Cosign 3 stores the signature and the attestation as OCI 1.1 referrers of the index, the
+      # format the policy-controller of fouteox/gitops verifies. The BuildKit provenance must come
+      # from this run and name the upstream source before it is attested.
+      - name: Sign, attest and verify the index
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+          UPSTREAM_REVISION: ${{ needs.build.outputs.revision }}
+          CERTIFICATE_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          EXPECTED_BUILDER_ID: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          image_ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "$image_ref"
+          provenance="$RUNNER_TEMP/provenance-arm64.json"
+          docker buildx imagetools inspect "$image_ref" \
+            --format '{{ json (index .Provenance "linux/arm64").SLSA }}' > "$provenance"
+          [[ "$(jq -er .runDetails.builder.id "$provenance")" == "$EXPECTED_BUILDER_ID" ]]
+          [[ "$(jq -er .buildDefinition.buildType "$provenance")" == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md" ]]
+          [[ "$(jq -er '.buildDefinition.externalParameters.request.root.request.args["vcs:source"]' "$provenance")" == "https://github.com/sockudo/sockudo" ]]
+          [[ "$(jq -er '.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]' "$provenance")" == "$UPSTREAM_REVISION" ]]
+          jq -er .runDetails.metadata.finishedOn "$provenance" >/dev/null
+          cosign attest --yes --predicate "$provenance" --type slsaprovenance1 "$image_ref"
+          cosign verify \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$image_ref" >/dev/null
+          cosign verify-attestation \
+            --certificate-identity "$CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --type slsaprovenance1 \
+            "$image_ref" >/dev/null
+      - name: Attest the index with GitHub
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.plan.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify the GitHub artifact attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/build-image.yml" \
+            --deny-self-hosted-runners \
+            --bundle-from-oci
+      - name: Publish the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${VERSION}" "${IMAGE}@${DIGEST}"
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${VERSION}" -f sha="$GITHUB_SHA" >/dev/null
+          echo "Published ${IMAGE}:${VERSION} = ${DIGEST}, upstream ${RELEASE}, signed and attested, built by ${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
