@@ -221,9 +221,9 @@ jobs:
           set -euo pipefail
           image_ref="${IMAGE}@${DIGEST}"
           cosign sign --yes "$image_ref"
-          provenance="$RUNNER_TEMP/provenance-arm64.json"
-          docker buildx imagetools inspect "$image_ref" \
-            --format '{{ json (index .Provenance "linux/arm64").SLSA }}' > "$provenance"
+          # A single platform: imagetools gives its provenance directly, not keyed by platform.
+          provenance="$RUNNER_TEMP/provenance.json"
+          docker buildx imagetools inspect "$image_ref" --format '{{ json .Provenance.SLSA }}' > "$provenance"
           [[ "$(jq -er .runDetails.builder.id "$provenance")" == "$EXPECTED_BUILDER_ID" ]]
           [[ "$(jq -er .buildDefinition.buildType "$provenance")" == "https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md" ]]
           [[ "$(jq -er '.buildDefinition.externalParameters.request.root.request.args["vcs:source"]' "$provenance")" == "https://github.com/sockudo/sockudo" ]]
